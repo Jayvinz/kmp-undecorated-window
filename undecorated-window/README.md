@@ -62,10 +62,52 @@ fun main() = application {
 
 于是缩放、拖动、Aero Snap、双击最大化、系统菜单、贴边分屏全部走原生代码，跟手性和普通窗口完全一致。
 
-两个必须注意的点：
+四个必须注意的点：
 
 1. **`SetWindowPos` 必须带 `SWP_FRAMECHANGED`**。只带 `SWP_NOSIZE | SWP_NOMOVE` 时系统不会重算非客户区，`WM_NCCALCSIZE` 根本不触发，表现为"安装成功但没效果"。
 2. **最大化时要内缩** `SM_CXSIZEFRAME + SM_CXPADDEDBORDER`。不缩的话客户区会溢出到屏幕外，盖住任务栏。
+3. **只钩顶层窗口的 `WndProc` 不够**，见下节。
+4. **系统给的边框宽度不能直接当热区宽度**，见「关于 `resizeBorder`」。
+
+### 子 HWND 会吞掉命中问询
+
+这是最隐蔽的一个坑，纯 `JFrame` 测不出来。
+
+Compose 的 `SkiaLayer` 会在客户区里创建一个**子 HWND**（实测类名 `SunAwtCanvas`，尺寸等于整个客户区）。真实鼠标落在这个子窗口上，于是系统只向**子窗口**发 `WM_NCHITTEST`，根本不会问父窗口。
+
+结果是一组极具欺骗性的现象：
+
+| 检查方式 | 结果 | 真相 |
+| --- | --- | --- |
+| 直接给父窗口 `SendMessage(WM_NCHITTEST)` | 返回 `HTTOP` | 假象：父窗口的返回值没被系统采纳 |
+| 真的按住上边缘拖 | 毫无反应 | 系统问的是子窗口，子窗口按默认行为返回了 `HTCLIENT` |
+| 只钩顶层 `WndProc` 的库 | 缩放、拖动全失效 | 钩子装对了，但事件根本不流经它 |
+
+修复是让子窗口**主动让位**：对客户区返回 `HTCLIENT`，其余一律返回 `HTTRANSPARENT(-1)`。
+
+```java
+int hit = hitTest(topHwnd, sx, sy, params);   // 注意：用顶层窗口的矩形算
+if (hit == HTCLIENT) return new LRESULT(HTCLIENT);
+return new LRESULT(HTTRANSPARENT);            // 系统把问询继续传给下方同线程窗口
+```
+
+`HTTRANSPARENT` 的语义正是"我不认这笔，你问下一个"。同线程的父窗口会接着被问，于是 `HTTOP`/`HTCAPTION` 由父窗口给出，系统按正常路径处理缩放与拖动。
+
+两个配套细节：
+
+- 子窗口做命中判断时，**必须传顶层窗口的矩形**。子窗口自己的坐标从 `(0,0)` 起，用它的矩形算出来的边带全错。
+- 子窗口是**延迟创建**的，`install()` 那一刻可能还不存在。所以要在 60/200/600/1500 ms 各补扫一次 `EnumChildWindows`，新出现的子窗口当场挂钩，卸载时逐个还原原 `WndProc`。
+
+`WM_NCHITTEST` 的 `lParam` 是**屏幕坐标**，不需要从子窗口坐标换算——这点帮了忙，父子两套 `WndProc` 可以共用同一个 `hitTest` 实现。
+
+### 关于 `resizeBorder`
+
+系统给出的边框宽度不一定能用作命中宽度。实测在某些 DPI 与渲染组合下
+`SM_CXSIZEFRAME + SM_CXPADDEDBORDER` 只有 **5 px**，于是上边缘只有 5 px 能缩放，
+鼠标稍偏 1 像素就被判成 `HTCAPTION`，表现为"想拖上边缘，窗口反而被移走了"。
+
+所以实际热区取 `max(系统边框宽, resizeBorder)`，默认 8 dp 并按 DPI 换算成像素。
+下边缘和左右两边通常没这个问题（系统热区本来就宽），但统一取较大值能保证四边手感一致。
 
 ### macOS：JDK 原生支持
 
@@ -101,7 +143,7 @@ repositories {
 }
 
 dependencies {
-    implementation("top.jayvin.kmp:undecorated-window:0.1.1")
+    implementation("top.jayvin.kmp:undecorated-window:0.1.2")
 }
 ```
 
@@ -197,6 +239,10 @@ when (UndecoratedWindow.backend) {
 | `state` | 900×600 | `WindowState` |
 | `captionHeight` | 44.dp | 顶部可拖动区高度，`Dp.Unspecified` = 整窗不可拖 |
 | `showControls` | `true` | 是否绘制三键（macOS 上无效） |
+| `controlsBackground` | 透明 | 三键底色。默认透明才能浮在渐变上 |
+| `controlsIconColor` | 主题色 | 三键图标颜色，深色渐变上需显式给浅色 |
+| `alwaysOnTop` | `false` | 窗口置顶 |
+| `resizeBorder` | 8.dp | 边缘缩放热区最小宽度，见「关于 `resizeBorder`」 |
 
 ### `WindowTitleBar(title, height = 44.dp, showControls = true)`
 
@@ -209,8 +255,8 @@ when (UndecoratedWindow.backend) {
 | `backend: ChromeBackend` | 当前机制 |
 | `requiresUndecorated: Boolean` | 该平台是否必须 `undecorated = true` |
 | `isSupported: Boolean` | 是否原生支持 |
-| `install(window, captionHeightPx, exclusionRectsPx): Handle` | 安装，重复调用安全 |
-| `updateHitTest(window, captionHeightPx, exclusionRectsPx)` | 只刷参数，不重装 |
+| `install(window, captionHeightPx, exclusionRectsPx, minResizeBandPx): Handle` | 安装，重复调用安全 |
+| `updateHitTest(window, captionHeightPx, exclusionRectsPx, minResizeBandPx)` | 只刷参数，不重装 |
 | `uninstall(window)` | 卸载并恢复原生外观 |
 | `startMoveResize(window, direction, button)` | Linux 委托移动/缩放 |
 | `clientAreaGap(window): Int` | 诊断：外框高 - 客户区高，0 = 标题栏已抹除 |
@@ -282,6 +328,29 @@ RESULT: PASS
 2. **标题区命中 `HTCAPTION`** —— 拖得动。返回 `HTCLIENT` 就是拖不动
 3. **内容区命中 `HTCLIENT`** —— 点得到。全返回 `HTCAPTION` 就是整个窗口变成一块拖动条，按钮全废
 
+### 但上面这些仍然测不出真实的缩放
+
+`:demo:verifyNative` 是**主动询问**窗口的命中结果，而真实鼠标事件走的是系统那条路。两者会不一致——这正是本轮修掉的 bug：问出来是 `HTTOP`，真拖却无效。
+
+所以另有两组验证，用 `java.awt.Robot` 发**真实鼠标按下/移动/抬起**，再从 `getBounds()` 读尺寸：
+
+```
+:demo:verifyResize        纯 JFrame，四边各拖一次
+:demo:verifyResizeCompose Compose 窗口，上/左各拖一次，并断言 child hwnds = 1
+```
+
+```
+上边缘下拖  520 -> 460   期望变矮  PASS
+下边缘上拖  460 -> 510   期望变高  PASS
+左边缘右拖  620 -> 670   期望变宽  PASS
+右边缘左拖  670 -> 720   期望变宽  PASS
+标题区拖动  尺寸不变、位置位移        PASS
+内容区点击  尺寸不变、位置不变        PASS
+RESULT: PASS
+```
+
+`child hwnds = 1` 这个断言是刻意加的：它是"SkiaLayer 子窗口确实存在"的证据，也是这组测试区别于纯 `JFrame` 版本的意义所在。少了它，问题会在 CI 里静默复现不了。
+
 ---
 
 ## 已知限制
@@ -321,7 +390,7 @@ kmp-undecorated-window/
 │       ├── LinuxChrome.java        EWMH 能力探测与委托
 │       ├── X11Native.java          libX11 最小封装
 │       └── RectPxProxy.java        跨语言矩形
-└── demo/                                示例 + 两组验证
+└── demo/                                示例 + 四组验证
 ```
 
 原生部分用 Java 写：Kotlin 对接 JNA 的 `Structure`/`LONG` 字段摩擦太大（`WinDef.RECT` 的字段是 `LONG` 类，Kotlin 侧的 `longValue()` 解析不到），用 Java 写这些边界更省事。Kotlin 侧只调 Java 门面，公共 API 不出现 JNA 类型。

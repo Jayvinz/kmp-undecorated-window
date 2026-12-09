@@ -121,7 +121,7 @@ macOS / Linux 上它是空操作，可以放心写进跨平台 UI。
 ## 依赖
 
 ```kotlin
-implementation("top.jayvin.kmp:undecorated-window:0.1.1")
+implementation("top.jayvin.kmp:undecorated-window:0.1.2")
 ```
 
 要求 Kotlin 2.x + Compose Multiplatform 1.7+、JDK 17。
