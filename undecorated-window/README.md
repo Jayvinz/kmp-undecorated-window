@@ -101,7 +101,7 @@ repositories {
 }
 
 dependencies {
-    implementation("top.jayvin.kmp:undecorated-window:0.1.0")
+    implementation("top.jayvin.kmp:undecorated-window:0.1.1")
 }
 ```
 

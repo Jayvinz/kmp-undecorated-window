@@ -117,9 +117,80 @@ if (hasEnvKey || hasPropKey) {
     }
 }
 
-// Javadoc 默认用平台编码；源码含中文，CI 跑 Linux 而本地跑 Windows，
-// 固定 UTF-8 才能得到可复现的 jar。
-tasks.withType<Javadoc>().configureEach {
+// ---------------------------------------------------------------------------
+// Javadoc jar
+//
+// Central 强制要求每个组件都带 javadoc 附件，缺了会得到
+//   "Javadocs must be provided but not found in entries"
+// 而且这个错误只在上传后的异步校验阶段才暴露 —— 上传本身是成功的，
+// CI 全绿，几天后才发现根本没发出去。
+//
+// KMP 的 withJava() 会生成 compileJava，但不会自动挂 javadoc 任务，
+// 所以这里自己产一个。
+//
+// 注意：任务注册必须平铺，不能在一个 tasks.register 的配置块里再 register ——
+// 配置阶段不允许嵌套注册，会报
+// "DefaultTaskContainer#register(...) cannot be executed in the current context"。
+// ---------------------------------------------------------------------------
+val javaSources = fileTree("src") { include("**/java/**/*.java") }
+
+// 先把 Javadoc 任务注册出来（即使没有 Java 源也注册，避免 NO-SOURCE 导致附件缺失）
+val javadocTask = tasks.register<Javadoc>("javadocForPublication") {
+    group = "documentation"
+    description = "Generates Javadoc from the Java sources in this module."
+    source = javaSources
+    // 源码含中文，CI 跑 Linux 而本地跑 Windows，固定 UTF-8 才能可复现
     options.encoding = "UTF-8"
     isFailOnError = false
+    // named() 返回 Provider，Javadoc.classpath 要的是 FileCollection，必须 .get() 解包
+    classpath = configurations.named("desktopCompileClasspath").get()
+    // 没有源文件时不要 fail，让 jar 任务自己处理空目录
+    onlyIf { !javaSources.isEmpty }
+}
+
+val javadocJar = tasks.register<Jar>("javadocJar") {
+    group = "documentation"
+    description = "Assembles a javadoc jar for Maven Central."
+    archiveClassifier.set("javadoc")
+    from(javadocTask)
+    // 纯 Kotlin 模块没有 Java 源时产出一个说明文件。
+    // 不能让任务整体跳过 —— 跳过等于附件缺失，Central 又会拒。
+    if (javaSources.isEmpty) {
+        from(
+            resources.text.fromString(
+                "This artifact is written in Kotlin. See the sources jar for KDoc."
+            )
+        ) { rename { "README.txt" } }
+    }
+}
+
+// 每个 publication 必须有自己的 artifact 实例。
+//
+// KMP 有 kotlinMultiplatform 和 desktop 两个 publication，如果两者都挂同一个
+// javadocJar，签名任务会为同一个 jar 产出两个 .asc，文件名相同 →
+// Gradle 报 "uses this output of task signXxx without declaring a dependency"，
+// 因为它无法确定该依赖哪个签名任务。
+//
+// 解法：artifactId 已由 publication 决定，这里给 Jar 任务带上 publication 名，
+// 保证每个 publication 的 javadoc 附件是独立文件。
+publishing.publications.withType<MavenPublication>().configureEach {
+    val pubName = name
+    val perPubJavadoc = tasks.register<Jar>("${pubName}JavadocJar") {
+        group = "documentation"
+        archiveClassifier.set("javadoc")
+        // 文件名跟随 publication，避免与另一个 publication 的产物重名
+        archiveBaseName.set(project.name)
+        destinationDirectory.set(
+            layout.buildDirectory.dir("javadoc-jars/$pubName")
+        )
+        from(javadocTask)
+        if (javaSources.isEmpty) {
+            from(
+                resources.text.fromString(
+                    "This artifact is written in Kotlin. See the sources jar for KDoc."
+                )
+            ) { rename { "README.txt" } }
+        }
+    }
+    artifact(perPubJavadoc)
 }
