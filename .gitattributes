@@ -1,0 +1,26 @@
+# 统一换行符与语言识别。
+#
+# gradlew 必须是 LF：Windows 上 checkout 若转成 CRLF，Linux CI 会报
+# `bash\r: No such file or directory` —— 这个错误信息完全不指向根因，
+# 排查很费时间，所以在这里锁死，而不是靠每个人的 core.autocrlf。
+
+* text=auto eol=lf
+
+# 明确指定，避免有人在 Windows 上重写
+gradlew text eol=lf
+
+# 批处理文件必须是 CRLF，否则 cmd.exe 解析异常
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 二进制文件不做换行转换，否则会被损坏
+*.jar binary
+*.zip binary
+*.png binary
+*.jpg binary
+*.gif binary
+*.ico binary
+
+# 语言统计
+*.kt linguist-language=Kotlin
+*.kts linguist-language=Kotlin

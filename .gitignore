@@ -1,0 +1,25 @@
+# Gradle
+.gradle/
+build/
+!gradle/wrapper/gradle-wrapper.jar
+!gradle/wrapper/gradle-wrapper.properties
+
+# 本地发布仓库：publish 的产物，不进版本控制
+local-repo/
+
+# Kotlin
+.kotlin/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# 系统
+.DS_Store
+Thumbs.db
+
+# 早期 Swing 层对照实验：只留源码与说明，第三方 jar 和编译产物不入库
+poc/lib/
+poc/out/
+gradle-dist/

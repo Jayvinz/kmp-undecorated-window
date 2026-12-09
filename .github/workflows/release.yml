@@ -1,0 +1,104 @@
+name: Release
+
+on:
+  push:
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Check that the tag matches libVersion
+        run: |
+          version="$(grep '^libVersion=' gradle.properties | cut -d= -f2)"
+          if [ "v$version" != "${GITHUB_REF_NAME}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match libVersion=$version" >&2
+            exit 1
+          fi
+
+      - name: Check release secrets
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          # SIGNING_PASSWORD is optional: the key may be unencrypted.
+          # SONATYPE_* are needed for the upload step below.
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "::error::SIGNING_KEY is not configured"
+            exit 1
+          fi
+
+      # KMP produces two publications per module: kotlinMultiplatform (the root
+      # module with Gradle metadata) and desktop (the actual JVM artifact).
+      # Both must be signed -- Central rejects a bundle where any file lacks .asc.
+      #
+      # No production repository is configured in the build itself, so this only
+      # writes to local-repo. The workflow below uploads that directory.
+      - name: Publish signed artifacts to the local repository
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+        run: ./gradlew :undecorated-window:publish --configure-on-demand
+
+      - name: Assert every artifact is signed
+        run: |
+          # A silent signing skip is the failure mode that wastes a whole release:
+          # the bundle uploads fine, then Central rejects it days later.
+          missing=0
+          for f in $(find local-repo -type f \
+              \( -name '*.jar' -o -name '*.module' -o -name '*.pom' \) \
+              ! -name 'maven-metadata*'); do
+            if [ ! -f "$f.asc" ]; then
+              echo "::error::$f has no signature"
+              missing=1
+            fi
+          done
+          exit $missing
+
+      - name: Bundle the Maven Central artifacts
+        run: |
+          # Derive the path from GROUP_ID so a coordinate change needs no workflow edit.
+          group_id="$(grep '^GROUP_ID=' gradle.properties | cut -d= -f2)"
+          group_path="$(echo "$group_id" | tr '.' '/')"
+          mkdir -p "build/central-bundle/${group_path}"
+          cp -R "local-repo/${group_path}/undecorated-window" "build/central-bundle/${group_path}/"
+          cp -R "local-repo/${group_path}/undecorated-window-desktop" "build/central-bundle/${group_path}/"
+          # Central requires md5 + sha1 for every file, so keep the checksums the
+          # local publication generated; only stale repository metadata has to go.
+          find build/central-bundle -type f -name 'maven-metadata.xml*' -delete
+          (cd build/central-bundle && zip -qr ../central-bundle.zip top)
+
+      - name: Upload the bundle to Maven Central
+        env:
+          SONATYPE_USERNAME: ${{ secrets.SONATYPE_USERNAME }}
+          SONATYPE_PASSWORD: ${{ secrets.SONATYPE_PASSWORD }}
+        run: |
+          token="$(printf '%s:%s' "$SONATYPE_USERNAME" "$SONATYPE_PASSWORD" | base64 -w0)"
+          version="${GITHUB_REF_NAME#v}"
+          deployment_id="$(curl --fail --silent --show-error --request POST \
+            --header "Authorization: Bearer $token" \
+            --form bundle=@build/central-bundle.zip \
+            "https://central.sonatype.com/api/v1/publisher/upload?name=undecorated-window-${version}&publishingType=AUTOMATIC")"
+          echo "Deployment id: $deployment_id"
+          # Central validates and publishes asynchronously. A successful upload is
+          # the release gate; check https://central.sonatype.com/publishing/deployments later.
+          echo "Central release submitted; publication continues asynchronously."
+
+      - name: Attach artifacts to the release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            undecorated-window/build/libs/*.jar
+          fail_on_unmatched_files: false
