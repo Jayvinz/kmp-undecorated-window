@@ -101,6 +101,13 @@ jobs:
       # Nothing in the bundle is wrong at upload time; only the validator knows.
       # So poll until the deployment leaves the pending state and fail the job
       # if it lands on FAILED.
+      #
+      # The budget has to cover Central's own queueing, not just its validation.
+      # v0.1.2 timed out at 40 x 15s and flipped to PUBLISHED 19 seconds later:
+      # the artifacts were already live while this job reported failure. 120
+      # attempts (~30 min) leaves room for a busy queue. Timeout is still a real
+      # failure signal, so an exceptionally slow deployment should be re-checked
+      # on the Central portal before assuming the code is broken.
       - name: Wait for Central to validate the deployment
         env:
           SONATYPE_USERNAME: ${{ secrets.SONATYPE_USERNAME }}
@@ -108,7 +115,7 @@ jobs:
         run: |
           token="$(printf '%s:%s' "$SONATYPE_USERNAME" "$SONATYPE_PASSWORD" | base64 -w0)"
           id="$(cat build/deployment-id.txt)"
-          for attempt in $(seq 1 40); do
+          for attempt in $(seq 1 120); do
             state="$(curl --fail --silent --show-error \
               --header "Authorization: Bearer $token" \
               "https://central.sonatype.com/api/v1/publisher/deployments" \
@@ -131,6 +138,7 @@ jobs:
             sleep 15
           done
           echo "::error::Timed out waiting for Central to validate the deployment"
+          echo "::error::Check https://central.sonatype.com/publishing/deployments before re-running."
           exit 1
 
       - name: Attach artifacts to the release
