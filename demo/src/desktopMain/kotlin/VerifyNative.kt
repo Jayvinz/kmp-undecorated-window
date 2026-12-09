@@ -82,18 +82,36 @@ object VerifyNative {
         println("hit test @title (y=20)  = ${name(captionHit)}   期望 HTCAPTION(2)")
         println("hit test @body  (y=300) = ${name(bodyHit)}   期望 HTCLIENT(1)")
 
+        // 第三组：排除区。这是"按钮点不动"的根因所在 ——
+        // 标题区默认返回 HTCAPTION，系统会把按下事件拿去拖窗口。
+        // 传入排除矩形后，同一位置必须变成 HTCLIENT。
+        val exclusion = intArrayOf(wr.left + 600, wr.top + 10, 138, 34)
+        UndecoratedWindow.updateHitTest(frame, 44, listOf(exclusion))
+        Thread.sleep(200)
+        val insideHit = hitTest(hwnd, exclusion[0] + 20, exclusion[1] + 15)
+        // 紧邻排除区右侧 1px 之外，仍应是拖动区
+        val outsideHit = hitTest(hwnd, exclusion[0] + exclusion[2] + 3, exclusion[1] + 15)
+
+        println("------------------------------------------------")
+        println("hit test @exclusion 内(按钮) = ${name(insideHit)}   期望 HTCLIENT(1)")
+        println("hit test @exclusion 外(标题) = ${name(outsideHit)}   期望 HTCAPTION(2)")
+
         val styleOk = (after and WS_THICKFRAME.toLong()) != 0L
         val captionOk = captionHit == HTCAPTION
         val bodyOk = bodyHit == HTCLIENT
+        val exclusionOk = insideHit == HTCLIENT && outsideHit == HTCAPTION
 
         println()
         println("thickframe kept    = $styleOk")
         println("caption draggable  = $captionOk")
         println("body interactive   = $bodyOk")
-        println(if (styleOk && captionOk && bodyOk) "RESULT: PASS" else "RESULT: FAIL")
+        println("exclusion honored  = $exclusionOk")
+
+        val allOk = styleOk && captionOk && bodyOk && exclusionOk
+        println(if (allOk) "RESULT: PASS" else "RESULT: FAIL")
 
         handle.uninstall()
-        System.exit(if (styleOk && captionOk && bodyOk) 0 else 1)
+        System.exit(if (allOk) 0 else 1)
     }
 
     /** 构造 lParam 并同步发送 WM_NCHITTEST。 */

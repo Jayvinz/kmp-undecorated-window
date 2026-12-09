@@ -60,11 +60,15 @@ public object UndecoratedWindow {
      * @param exclusionRectsPx 需从拖动区排除的矩形 `[x, y, w, h]`（物理像素，窗口坐标），
      *        通常是自绘的最小化/最大化/关闭按钮。漏传会导致按钮点不动 ——
      *        因为 HTCAPTION 会把按下事件交给系统去做窗口拖动。
+     * @param minResizeBandPx 边缘缩放热区的最小宽度（物理像素）。
+     *        系统给出的边框宽度可能只有 5px，那样上边缘几乎点不中，
+     *        鼠标一偏就变成拖动窗口。传 0 表示只信系统值。
      */
     public fun install(
         window: Window,
         captionHeightPx: Int,
-        exclusionRectsPx: List<IntArray> = emptyList()
+        exclusionRectsPx: List<IntArray> = emptyList(),
+        minResizeBandPx: Int = 0
     ): Handle {
         val impl = chrome ?: return NoopHandle
 
@@ -73,10 +77,11 @@ public object UndecoratedWindow {
         if (existing != null) {
             existing.params.captionHeightPx = captionHeightPx
             existing.params.exclusionRects = toRaw(exclusionRectsPx)
+            existing.params.minResizeBandPx = minResizeBandPx
             return existing.handle
         }
 
-        val params = ChromeParams(captionHeightPx, toRaw(exclusionRectsPx))
+        val params = ChromeParams(captionHeightPx, toRaw(exclusionRectsPx), minResizeBandPx)
         val raw = impl.install(window, params)
 
         val guarded = object : Handle {
@@ -100,11 +105,13 @@ public object UndecoratedWindow {
     public fun updateHitTest(
         window: Window,
         captionHeightPx: Int,
-        exclusionRectsPx: List<IntArray> = emptyList()
+        exclusionRectsPx: List<IntArray> = emptyList(),
+        minResizeBandPx: Int = 0
     ) {
         val entry = installed[window] ?: return
         entry.params.captionHeightPx = captionHeightPx
         entry.params.exclusionRects = toRaw(exclusionRectsPx)
+        entry.params.minResizeBandPx = minResizeBandPx
     }
 
     /** 主动卸载某窗口的 chrome。 */

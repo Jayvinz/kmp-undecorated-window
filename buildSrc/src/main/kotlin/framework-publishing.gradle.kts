@@ -142,10 +142,15 @@ val javadocTask = tasks.register<Javadoc>("javadocForPublication") {
     // 源码含中文，CI 跑 Linux 而本地跑 Windows，固定 UTF-8 才能可复现
     options.encoding = "UTF-8"
     isFailOnError = false
-    // named() 返回 Provider，Javadoc.classpath 要的是 FileCollection，必须 .get() 解包
-    classpath = configurations.named("desktopCompileClasspath").get()
+    // 用 runtimeClasspath 而不是 compileClasspath：本库的 JNA 是 implementation 依赖，
+    // 不在 compileClasspath 上，而 Java 源码直接 import com.sun.jna.*，
+    // 用 compileClasspath 会刷一屏 "cannot find symbol" —— 不影响产物，但会淹没真正的错误。
+    classpath = configurations.named("desktopRuntimeClasspath").get()
     // 没有源文件时不要 fail，让 jar 任务自己处理空目录
     onlyIf { !javaSources.isEmpty }
+    // 未解析的类型（如 JDK 内部类）不该挡住发布；附件存在性才是 Central 的要求
+    (options as StandardJavadocDocletOptions).addBooleanOption("Xdoclint:none", true)
+    (options as StandardJavadocDocletOptions).addStringOption("Xmaxwarns", "1")
 }
 
 val javadocJar = tasks.register<Jar>("javadocJar") {

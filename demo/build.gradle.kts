@@ -52,6 +52,31 @@ tasks.register<JavaExec>("verifyNative") {
     dependsOn("desktopMainClasses")
 }
 
+// 真实鼠标拖动验证：四边缩放是否真的生效
+tasks.register<JavaExec>("verifyResize") {
+    group = "verification"
+    mainClass.set("demo.VerifyResize")
+    // 允许 -Pband=0 传入缩放带下限，用来对比修复前后
+    (project.findProperty("band") as String?)?.let { args(it) }
+    val comp = kotlin.targets.getByName("desktop")
+        .compilations.getByName("main") as org.jetbrains.kotlin.gradle.plugin.KotlinCompilation<*>
+    classpath = files(
+        comp.output.allOutputs,
+        comp.runtimeDependencyFiles
+    )
+    dependsOn("desktopMainClasses")
+}
+
+// Compose 窗口内的边缘缩放：纯 JFrame 测不出子 HWND 导致的失效
+tasks.register<JavaExec>("verifyResizeCompose") {
+    group = "verification"
+    mainClass.set("demo.VerifyResizeCompose")
+    val comp = kotlin.targets.getByName("desktop")
+        .compilations.getByName("main") as org.jetbrains.kotlin.gradle.plugin.KotlinCompilation<*>
+    classpath = files(comp.output.allOutputs, comp.runtimeDependencyFiles)
+    dependsOn("desktopMainClasses")
+}
+
 compose.desktop {
     application {
         mainClass = "demo.MainKt"

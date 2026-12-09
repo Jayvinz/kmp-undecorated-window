@@ -19,9 +19,26 @@ public final class ChromeParams {
      */
     public volatile int[][] exclusionRects;
 
+    /**
+     * 边缘缩放热区的最小宽度，物理像素。0 表示不设下限、只用系统边框宽度。
+     *
+     * 为什么需要下限：系统给出的边框宽度并不总是可用的命中宽度。
+     * 实测在 100% 缩放、Compose 进程下
+     * {@code SM_CXSIZEFRAME + SM_CXPADDEDBORDER} 只有 5px，
+     * 于是上边缘只有 5px 能缩放，再往下就是 HTCAPTION ——
+     * 表现为"鼠标放到上边缘拖不动，窗口反而被移动了"。
+     * 调用方按 dp 换算后传入，保证不同 DPI 下热区的手感一致。
+     */
+    public volatile int minResizeBandPx;
+
     public ChromeParams(int captionHeightPx, int[][] exclusionRects) {
+        this(captionHeightPx, exclusionRects, 0);
+    }
+
+    public ChromeParams(int captionHeightPx, int[][] exclusionRects, int minResizeBandPx) {
         this.captionHeightPx = captionHeightPx;
         this.exclusionRects = exclusionRects == null ? new int[0][] : exclusionRects;
+        this.minResizeBandPx = minResizeBandPx;
     }
 
     /** 由 {@code List<RectPxProxy>} 转成裸数组，省掉回调里的一次装箱遍历。 */

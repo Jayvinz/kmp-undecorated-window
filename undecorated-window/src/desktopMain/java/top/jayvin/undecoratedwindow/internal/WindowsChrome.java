@@ -6,12 +6,15 @@ import com.sun.jna.Pointer;
 import com.sun.jna.Structure;
 import com.sun.jna.platform.win32.User32;
 import com.sun.jna.platform.win32.WinDef;
+import com.sun.jna.platform.win32.WinUser;
 import com.sun.jna.win32.StdCallLibrary;
 import com.sun.jna.win32.W32APIOptions;
 
 import java.awt.Window;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -35,6 +38,7 @@ public final class WindowsChrome implements WindowChrome {
 
     private static final int HTCLIENT = 1;
     private static final int HTCAPTION = 2;
+    private static final int HTTRANSPARENT = -1;
     private static final int HTLEFT = 10;
     private static final int HTRIGHT = 11;
     private static final int HTTOP = 12;
@@ -148,49 +152,7 @@ public final class WindowsChrome implements WindowChrome {
                     // WM_NCHITTEST 的坐标是 16 位带符号的屏幕坐标
                     int sx = (short) (lp & 0xFFFF);
                     int sy = (short) ((lp >> 16) & 0xFFFF);
-
-                    WinDef.RECT wr = new WinDef.RECT();
-                    User32.INSTANCE.GetWindowRect(h, wr);
-                    int rx = sx - wr.left;
-                    int ry = sy - wr.top;
-                    int ww = wr.right - wr.left;
-                    int wh = wr.bottom - wr.top;
-
-                    int captionH = params.captionHeightPx;
-                    int[][] boxes = params.exclusionRects;
-                    boolean zoomed = User32Ex.INSTANCE.IsZoomed(h);
-
-                    // 自绘按钮必须先于"标题区"判断，否则 HTCAPTION 会吃掉点击。
-                    // 但排在"边框"判断之后：贴边 b 像素仍是缩放热区，与原生行为一致。
-                    // 注意这里不能因为 zoomed 就跳过按钮判断 —— 最大化时按钮仍在，
-                    // 早先的写法把 zoomed 分支提到最前面，导致最大化后三键全部点不动。
-                    int b = borderPx();
-                    boolean inBorder = !zoomed
-                            && (rx < b || rx > ww - b || ry < b || ry > wh - b);
-                    if (!inBorder && hitAny(boxes, rx, ry)) {
-                        return new WinDef.LRESULT(HTCLIENT);
-                    }
-
-                    if (zoomed) {
-                        // 最大化时没有可缩放边框，但标题拖动区仍需保留，
-                        // 否则已最大化的窗口拖不动（Windows 允许拖下来还原）
-                        return new WinDef.LRESULT(ry < captionH ? HTCAPTION : HTCLIENT);
-                    }
-
-                    boolean left = rx < b, right = rx > ww - b;
-                    boolean top = ry < b, bottom = ry > wh - b;
-
-                    if (top && left) return new WinDef.LRESULT(HTTOPLEFT);
-                    if (top && right) return new WinDef.LRESULT(HTTOPRIGHT);
-                    if (bottom && left) return new WinDef.LRESULT(HTBOTTOMLEFT);
-                    if (bottom && right) return new WinDef.LRESULT(HTBOTTOMRIGHT);
-                    if (left) return new WinDef.LRESULT(HTLEFT);
-                    if (right) return new WinDef.LRESULT(HTRIGHT);
-                    if (top) return new WinDef.LRESULT(HTTOP);
-                    if (bottom) return new WinDef.LRESULT(HTBOTTOM);
-
-                    if (ry < captionH) return new WinDef.LRESULT(HTCAPTION);
-                    return new WinDef.LRESULT(HTCLIENT);
+                    return new WinDef.LRESULT(hitTest(hwnd, sx, sy, params));
                 }
 
                 case WM_SETTINGCHANGE:
@@ -214,8 +176,19 @@ public final class WindowsChrome implements WindowChrome {
 
         LIVE.add(proc);
 
+        // 关键：把子窗口也接管。
+        // Compose 的 SkiaLayer 会创建覆盖整个客户区的 SunAwtCanvas 子 HWND，
+        // 真实鼠标事件落在子窗口上，系统只问子窗口的 WM_NCHITTEST。
+        // 不接管子窗口，父窗口算得再对也永远收不到问询 ——
+        // 这正是"命中测试单独问是 HTTOP、真实拖动却完全没反应"的原因。
+        ChildHitTest children = new ChildHitTest(hwnd, params);
+        children.install();
+        // SkiaLayer 可能晚于窗口创建，装完再补扫几次
+        children.scheduleRescan();
+
         return () -> {
             if (alive.compareAndSet(true, false)) {
+                children.uninstall();
                 User32Ex.INSTANCE.SetWindowLongPtr(hwnd, GWLP_WNDPROC, prev);
                 LIVE.remove(proc);
                 // 恢复原 WndProc 后必须再触发一次 NC 重算，
@@ -226,9 +199,191 @@ public final class WindowsChrome implements WindowChrome {
         };
     }
 
+    /**
+     * 给顶层窗口的所有子 HWND 挂上 WM_NCHITTEST 转发。
+     *
+     * 为什么必须这么做：AWT/Swing 的 heavyweight 组件（这里是 SkiaLayer 的
+     * SunAwtCanvas）是真正的子窗口，鼠标事件由它接收，
+     * 系统向**子窗口**发 WM_NCHITTEST，父窗口的 WndProc 不会被调用。
+     */
+    private static final class ChildHitTest {
+
+        private final WinDef.HWND top;
+        private final ChromeParams params;
+        /** 子 HWND -> 原 WndProc，卸载时逐个还原。 */
+        private final Map<Long, Pointer> originals = new ConcurrentHashMap<>();
+        /** 强引用，防止回调被 GC（否则进程会崩）。 */
+        private final List<WndProcCallback> procs = new CopyOnWriteArrayList<>();
+        private volatile boolean alive = true;
+
+        ChildHitTest(WinDef.HWND top, ChromeParams params) {
+            this.top = top;
+            this.params = params;
+        }
+
+        void install() {
+            rescan();
+        }
+
+        /** 少数情况下子窗口是异步创建的，多扫几轮兜底。 */
+        void scheduleRescan() {
+            for (long delay : new long[]{60, 200, 600, 1500}) {
+                new Thread(() -> {
+                    try {
+                        Thread.sleep(delay);
+                    } catch (InterruptedException ignored) {
+                        return;
+                    }
+                    if (alive) {
+                        rescan();
+                    }
+                }, "undecorated-window-childscan").start();
+            }
+        }
+
+        private void rescan() {
+            if (!alive) return;
+            try {
+                User32.INSTANCE.EnumChildWindows(top, new WinUser.WNDENUMPROC() {
+                    @Override
+                    public boolean callback(WinDef.HWND child, Pointer data) {
+                        hook(child);
+                        return true;
+                    }
+                }, null);
+            } catch (Throwable t) {
+                // 扫描失败不该影响主功能
+                System.err.println("[undecorated-window] child scan failed: " + t);
+            }
+        }
+
+        private void hook(WinDef.HWND child) {
+            long key = Pointer.nativeValue(child.getPointer());
+            if (originals.containsKey(key)) return;   // 已接管
+
+            Pointer prev = User32Ex.INSTANCE.GetWindowLongPtr(child, GWLP_WNDPROC);
+            if (prev == null) return;
+
+            WndProcCallback proc = (h, msg, w, l) -> {
+                if (msg == WM_NCHITTEST) {
+                    long lp = l.longValue();
+                    int sx = (short) (lp & 0xFFFF);
+                    int sy = (short) ((lp >> 16) & 0xFFFF);
+                    // 用顶层窗口的矩形做参考系，子窗口自身坐标不能用
+                    int hit = hitTest(top, sx, sy, params);
+
+                    // 关键：子窗口绝不能直接返回 HTTOP/HTCAPTION。
+                    // 系统只对顶层窗口执行缩放循环与拖动，
+                    // 子窗口返回这些值等于石沉大海 —— 实测确实毫无反应。
+                    // 正确做法是返回 HTTRANSPARENT(-1)，让系统继续向下询问，
+                    // 交给父窗口去返回真正的命中值。
+                    if (hit == HTCLIENT) {
+                        return new WinDef.LRESULT(HTCLIENT);   // 内容区正常收点击
+                    }
+                    return new WinDef.LRESULT(HTTRANSPARENT);
+                }
+                return User32Ex.INSTANCE.CallWindowProc(prev, h, msg, w, l);
+            };
+
+            User32Ex.INSTANCE.SetWindowLongPtr(child, GWLP_WNDPROC,
+                    CallbackReference.getFunctionPointer(proc));
+            originals.put(key, prev);
+            procs.add(proc);
+            LIVE.add(proc);
+        }
+
+        void uninstall() {
+            alive = false;
+            for (Map.Entry<Long, Pointer> e : originals.entrySet()) {
+                try {
+                    User32Ex.INSTANCE.SetWindowLongPtr(
+                            new WinDef.HWND(Pointer.createConstant(e.getKey())),
+                            GWLP_WNDPROC, e.getValue());
+                } catch (Throwable ignored) {
+                    // 子窗口可能已随窗口销毁，忽略
+                }
+            }
+            LIVE.removeAll(procs);
+            originals.clear();
+            procs.clear();
+        }
+    }
+
+    /**
+     * 计算某个屏幕坐标应返回的命中值。
+     *
+     * 注意参考系是**顶层窗口**的矩形，与哪个 HWND 收到消息无关 ——
+     * 子窗口（Compose 的 SkiaLayer）也要用父窗口的矩形来算，
+     * 否则边缘热区会错位。
+     *
+     * @param topHwnd 顶层窗口句柄
+     * @param sx sy 屏幕坐标
+     */
+    private static int hitTest(WinDef.HWND topHwnd, int sx, int sy, ChromeParams params) {
+        WinDef.RECT wr = new WinDef.RECT();
+        User32.INSTANCE.GetWindowRect(topHwnd, wr);
+        int rx = sx - wr.left;
+        int ry = sy - wr.top;
+        int ww = wr.right - wr.left;
+        int wh = wr.bottom - wr.top;
+
+        int captionH = params.captionHeightPx;
+        int[][] boxes = params.exclusionRects;
+        boolean zoomed = User32Ex.INSTANCE.IsZoomed(topHwnd);
+
+        // 自绘按钮必须先于"标题区"判断，否则 HTCAPTION 会吃掉点击。
+        // 但排在"边框"判断之后：贴边 b 像素仍是缩放热区，与原生行为一致。
+        // 注意这里不能因为 zoomed 就跳过按钮判断 —— 最大化时按钮仍在，
+        // 早先的写法把 zoomed 分支提到最前面，导致最大化后三键全部点不动。
+        int b = resizeBand(params);
+        boolean inBorder = !zoomed
+                && (rx < b || rx > ww - b || ry < b || ry > wh - b);
+        if (!inBorder && hitAny(boxes, rx, ry)) {
+            return HTCLIENT;
+        }
+
+        if (zoomed) {
+            // 最大化时没有可缩放边框，但标题拖动区仍需保留，
+            // 否则已最大化的窗口拖不动（Windows 允许拖下来还原）
+            return ry < captionH ? HTCAPTION : HTCLIENT;
+        }
+
+        boolean left = rx < b, right = rx > ww - b;
+        boolean top = ry < b, bottom = ry > wh - b;
+
+        if (top && left) return HTTOPLEFT;
+        if (top && right) return HTTOPRIGHT;
+        if (bottom && left) return HTBOTTOMLEFT;
+        if (bottom && right) return HTBOTTOMRIGHT;
+        if (left) return HTLEFT;
+        if (right) return HTRIGHT;
+        if (top) return HTTOP;
+        if (bottom) return HTBOTTOM;
+
+        if (ry < captionH) return HTCAPTION;
+        return HTCLIENT;
+    }
+
     private static int borderPx() {
         return User32Ex.INSTANCE.GetSystemMetrics(SM_CXSIZEFRAME)
                 + User32Ex.INSTANCE.GetSystemMetrics(SM_CXPADDEDBORDER);
+    }
+
+    /**
+     * 实际的边缘缩放热区宽度。
+     *
+     * 不能直接用 {@link #borderPx()}：它反映的是"系统画了多宽的边框"，
+     * 而窗口客户区已被 WM_NCCALCSIZE 压成 0，系统不再画边框。
+     * 实测该值在 100% 缩放下只有 5px，导致上边缘只有 5px 可缩放，
+     * 鼠标稍偏一点就被判成 HTCAPTION，窗口被拖动而不是缩放 ——
+     * 这是"去掉标题栏后上边缘拖不动"的真正原因。
+     *
+     * 所以取系统值与调用方给定下限的较大者，手感才和原生窗口一致。
+     */
+    private static int resizeBand(ChromeParams params) {
+        int system = borderPx();
+        int min = params == null ? 0 : params.minResizeBandPx;
+        return Math.max(system, min);
     }
 
     private static boolean hitAny(int[][] boxes, int x, int y) {
