@@ -92,9 +92,46 @@ jobs:
             --form bundle=@build/central-bundle.zip \
             "https://central.sonatype.com/api/v1/publisher/upload?name=undecorated-window-${version}&publishingType=AUTOMATIC")"
           echo "Deployment id: $deployment_id"
-          # Central validates and publishes asynchronously. A successful upload is
-          # the release gate; check https://central.sonatype.com/publishing/deployments later.
-          echo "Central release submitted; publication continues asynchronously."
+          echo "$deployment_id" > build/deployment-id.txt
+
+      # A successful upload is NOT a successful release. Central validates the
+      # bundle asynchronously and can reject it minutes later -- the first real
+      # run of this workflow failed exactly here, with a green upload step:
+      #   "Javadocs must be provided but not found in entries"
+      # Nothing in the bundle is wrong at upload time; only the validator knows.
+      # So poll until the deployment leaves the pending state and fail the job
+      # if it lands on FAILED.
+      - name: Wait for Central to validate the deployment
+        env:
+          SONATYPE_USERNAME: ${{ secrets.SONATYPE_USERNAME }}
+          SONATYPE_PASSWORD: ${{ secrets.SONATYPE_PASSWORD }}
+        run: |
+          token="$(printf '%s:%s' "$SONATYPE_USERNAME" "$SONATYPE_PASSWORD" | base64 -w0)"
+          id="$(cat build/deployment-id.txt)"
+          for attempt in $(seq 1 40); do
+            state="$(curl --fail --silent --show-error \
+              --header "Authorization: Bearer $token" \
+              "https://central.sonatype.com/api/v1/publisher/deployments" \
+              | python3 -c "
+          import json,sys
+          data=json.load(sys.stdin)
+          for d in data.get('deployments',[]):
+              if d['deploymentId']=='${id}':
+                  print(d['deploymentState'])
+                  for c in d.get('deploymentComponents') or []:
+                      for e in c.get('errors') or []:
+                          print('  error in', c['name'], ':', e, file=sys.stderr)
+                  break
+          ")"
+            echo "attempt $attempt: $state"
+            case "$state" in
+              PUBLISHED) echo "Central accepted and published the release."; exit 0 ;;
+              FAILED)    echo "::error::Central rejected the deployment"; exit 1 ;;
+            esac
+            sleep 15
+          done
+          echo "::error::Timed out waiting for Central to validate the deployment"
+          exit 1
 
       - name: Attach artifacts to the release
         uses: softprops/action-gh-release@v2
