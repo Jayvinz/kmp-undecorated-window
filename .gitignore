@@ -23,3 +23,6 @@ Thumbs.db
 poc/lib/
 poc/out/
 gradle-dist/
+
+# 项目内部元数据
+.workbuddy/
