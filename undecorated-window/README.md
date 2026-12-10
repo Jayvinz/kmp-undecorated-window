@@ -436,10 +436,25 @@ workflow 做的事：
 4. **断言每个 `.jar`/`.module`/`.pom` 都有对应 `.asc`** —— 静默跳过签名是最贵的失败模式：上传成功，几天后 Central 才拒
 5. 从 `GROUP_ID` 推导路径打包 zip
 6. 上传 Central Portal（`publishingType=AUTOMATIC`）
+7. 在 Step Summary 里写下 deployment id 与门户链接
 
 需要配置的仓库 secrets：`SIGNING_KEY`、`SIGNING_PASSWORD`、`SONATYPE_USERNAME`、`SONATYPE_PASSWORD`。
 
-Central 的校验是异步的，上传成功即为发布门槛，到 https://central.sonatype.com/publishing/deployments 看后续状态。
+### workflow 不等 Central 的校验结果
+
+上传成功后再去轮询"Central 到底认不认"，看起来更严谨，实际是个陷阱：**校验耗时没有上界**，把异步结果当作 CI 的成功判据，就必然周期性地误报失败。
+
+v0.1.2 就是这么翻车的——CI 在 40×15s（10 分钟）处判定超时、工作流变红，而 Central 在 **19 秒后**才翻成 `PUBLISHED`。产物全程都已上线，红叉纯属误导。
+
+所以 `release.yml` 把边界划在"上传完成并进入处理队列"，不等校验。代价要说清楚：**若 Central 事后拒收，这次 workflow 不会变红**。历史上真出现过一次（`Javadocs must be provided but not found in entries`），当时是靠轮询抓到的，现在得自己看门户。
+
+发布后想确认结果，看 Step Summary 里的链接，或者直接查 metadata：
+
+```bash
+curl -s https://repo1.maven.org/maven2/top/jayvin/kmp/undecorated-window/maven-metadata.xml
+```
+
+出现目标版本号就是真上线了——这比 workflow 的颜色可靠。
 
 ---
 

@@ -94,52 +94,42 @@ jobs:
           echo "Deployment id: $deployment_id"
           echo "$deployment_id" > build/deployment-id.txt
 
-      # A successful upload is NOT a successful release. Central validates the
-      # bundle asynchronously and can reject it minutes later -- the first real
-      # run of this workflow failed exactly here, with a green upload step:
-      #   "Javadocs must be provided but not found in entries"
-      # Nothing in the bundle is wrong at upload time; only the validator knows.
-      # So poll until the deployment leaves the pending state and fail the job
-      # if it lands on FAILED.
+      # Deliberately NOT waiting for Central's verdict.
       #
-      # The budget has to cover Central's own queueing, not just its validation.
-      # v0.1.2 timed out at 40 x 15s and flipped to PUBLISHED 19 seconds later:
-      # the artifacts were already live while this job reported failure. 120
-      # attempts (~30 min) leaves room for a busy queue. Timeout is still a real
-      # failure signal, so an exceptionally slow deployment should be re-checked
-      # on the Central portal before assuming the code is broken.
-      - name: Wait for Central to validate the deployment
-        env:
-          SONATYPE_USERNAME: ${{ secrets.SONATYPE_USERNAME }}
-          SONATYPE_PASSWORD: ${{ secrets.SONATYPE_PASSWORD }}
+      # Central validates asynchronously and only the validator knows whether a
+      # bundle is acceptable -- an early run uploaded green and was rejected
+      # minutes later ("Javadocs must be provided but not found in entries").
+      # Polling for that verdict looks like the fix, but it swaps a missed
+      # rejection for something worse: validation time is unbounded, so the job
+      # reports failure on releases that actually shipped. v0.1.2 did exactly
+      # that -- the job timed out, Central flipped to PUBLISHED 19 seconds later,
+      # and the artifacts were live the whole time the build was red.
+      #
+      # "Uploaded and accepted for processing" is the boundary this job can
+      # honestly own. The verdict belongs to the Central portal, so record where
+      # to look rather than pretending to watch it.
+      #
+      # Trade-off, stated plainly: a bundle Central later rejects will NOT turn
+      # this workflow red. Check the portal link below after a release.
+      - name: Record the deployment
         run: |
-          token="$(printf '%s:%s' "$SONATYPE_USERNAME" "$SONATYPE_PASSWORD" | base64 -w0)"
           id="$(cat build/deployment-id.txt)"
-          for attempt in $(seq 1 120); do
-            state="$(curl --fail --silent --show-error \
-              --header "Authorization: Bearer $token" \
-              "https://central.sonatype.com/api/v1/publisher/deployments" \
-              | python3 -c "
-          import json,sys
-          data=json.load(sys.stdin)
-          for d in data.get('deployments',[]):
-              if d['deploymentId']=='${id}':
-                  print(d['deploymentState'])
-                  for c in d.get('deploymentComponents') or []:
-                      for e in c.get('errors') or []:
-                          print('  error in', c['name'], ':', e, file=sys.stderr)
-                  break
-          ")"
-            echo "attempt $attempt: $state"
-            case "$state" in
-              PUBLISHED) echo "Central accepted and published the release."; exit 0 ;;
-              FAILED)    echo "::error::Central rejected the deployment"; exit 1 ;;
-            esac
-            sleep 15
-          done
-          echo "::error::Timed out waiting for Central to validate the deployment"
-          echo "::error::Check https://central.sonatype.com/publishing/deployments before re-running."
-          exit 1
+          version="${GITHUB_REF_NAME#v}"
+          portal="https://central.sonatype.com/publishing/deployments"
+          echo "::notice::Uploaded undecorated-window ${version} to Maven Central (deployment ${id})"
+          echo "::notice::Validation is asynchronous -- track it at ${portal}"
+          {
+            echo "### Maven Central deployment"
+            echo ""
+            echo "| | |"
+            echo "| --- | --- |"
+            echo "| Version | \`${version}\` |"
+            echo "| Deployment | \`${id}\` |"
+            echo "| State at upload | accepted for processing |"
+            echo ""
+            echo "Validation is asynchronous and not awaited by this job."
+            echo "Track the verdict at ${portal}."
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Attach artifacts to the release
         uses: softprops/action-gh-release@v2
